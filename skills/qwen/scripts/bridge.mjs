@@ -122,6 +122,7 @@ export async function run(agent, adapter) {
   let lastError;
   const stream = {
     rememberError(message) { lastError = diagnostic(message); },
+    clearError() { lastError = undefined; },
     emit,
     delta(text) {
       if (typeof text !== 'string' || !text) return;
@@ -137,9 +138,11 @@ export async function run(agent, adapter) {
       terminal = typeof text === 'string' && text.trim()
         ? { text } : { error: 'Empty final response. Check tool results before retrying.' };
     },
-    fail(reason) { terminal = { error: diagnostic(reason) || 'CLI reported failure' }; },
+    fail(reason, fallback = 'CLI reported failure') {
+      terminal = { error: diagnostic(reason), fallback };
+    },
   };
-  const { args, input, onEvent } = adapter(opts, stream);
+  const { args, input, onEvent, onTrailingEvent } = adapter(opts, stream);
   if (opts.model) args.push('--model', opts.model);
   emit('starting', { mode: opts.write ? 'write' : 'review' });
 
@@ -199,10 +202,13 @@ export async function run(agent, adapter) {
   });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on('line', line => {
-    if (stopped || terminal || !line.trim()) return;
+    if (stopped || !line.trim() || (terminal && !onTrailingEvent)) return;
     let event;
     try { event = JSON.parse(line); } catch { return; } // Ignore non-protocol banners.
-    if (event && typeof event === 'object') onEvent(event);
+    if (!event || typeof event !== 'object') return;
+    // Once a result is sealed, only collect diagnostics for a possible exit failure.
+    if (terminal) onTrailingEvent(event);
+    else onEvent(event);
   });
   child.once('close', (code, signal) => {
     clearTimeout(heartbeat);
@@ -215,7 +221,7 @@ export async function run(agent, adapter) {
     } else if (launchError || code !== 0 || !terminal || 'error' in terminal) {
       process.exitCode = launchError ? 127 : code || 1;
       const lines = stderr.trim().split('\n').filter(line => !/^\s+at /.test(line));
-      const reason = launchError || terminal?.error || lastError || lines.at(-1)
+      const reason = launchError || terminal?.error || lines.at(-1) || lastError || terminal?.fallback
         || (signal ? 'CLI stopped by ' + signal : code ? 'CLI exited ' + code : 'Missing final event');
       emit('failed', { exit_code: process.exitCode, message: diagnostic(reason) });
     } else {

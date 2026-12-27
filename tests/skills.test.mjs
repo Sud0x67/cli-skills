@@ -298,3 +298,49 @@ test('a failed install leaves no partial skill and can be retried', () => {
   assert.equal(install().status, 0);
   assert(existsSync(join(destination, 'SKILL.md')));
 });
+
+test('Codex excludes pre-tool progress and commentary from the final answer', () => {
+  const progress = { type: 'item.completed', item: { type: 'agent_message', text: 'Checking' } };
+  const end = { type: 'turn.completed' };
+  for (const sequence of [
+    [progress, { type: 'item.started', item: cmd }],
+    [progress, { type: 'item.completed', item: cmd }],
+    [{ ...progress, item: { ...progress.item, phase: 'commentary' } }],
+  ]) {
+    const r = invoke('codex', [...sequence, end], ['--jsonl']);
+    const events = lines(r.stdout);
+    assert(events.some(e => e.type === 'delta' && e.text === 'Checking'));
+    assert.equal(events.at(-1).type, 'failed');
+    assert.equal(r.status, 1);
+  }
+  const result = invoke('codex', [progress, ...traces.codex.slice(2)]);
+  assert.equal(result.stdout, '答复\n');
+});
+
+test('Codex reports final diagnostics ahead of transient errors', () => {
+  const retry = { type: 'error', message: 'Reconnecting...' };
+  const env = { EXIT: '1', DIAGNOSTIC: 'Fatal: disk full\n' };
+  for (const events of [[retry], [retry, ...traces.codex], [retry, { type: 'turn.failed' }]]) {
+    const r = invoke('codex', events, ['--jsonl'], env);
+    assert.equal(lines(r.stdout).at(-1).message, 'Fatal: disk full');
+  }
+  const failure = { type: 'turn.failed', error: { message: 'Request denied' } };
+  const r = invoke('codex', [retry, failure], ['--jsonl'], env);
+  assert.equal(lines(r.stdout).at(-1).message, 'Request denied');
+});
+
+test('Codex keeps late diagnostics without overwriting the final answer', () => {
+  const events = [...traces.codex, { type: 'error', message: 'Failed to flush session' }];
+  const r = invoke('codex', events, ['--jsonl'], { EXIT: '1' });
+  assert.equal(r.status, 1);
+  assert.equal(lines(r.stdout).at(-1).message, 'Failed to flush session');
+  assert.equal(invoke('codex', events).stdout, '答复\n');
+});
+
+test('Codex forgets errors after recovery but retains details for bare turn failures', () => {
+  const error = { type: 'error', message: 'Request interrupted' };
+  const failure = { type: 'turn.failed' };
+  const reason = events => lines(invoke('codex', events, ['--jsonl']).stdout).at(-1).message;
+  assert.equal(reason([error, failure]), error.message);
+  assert.equal(reason([error, { type: 'turn.started' }, failure]), 'Codex turn failed');
+});
