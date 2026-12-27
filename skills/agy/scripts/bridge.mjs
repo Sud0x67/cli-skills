@@ -15,7 +15,7 @@ function seconds(value, flag) {
   return n * 1000;
 }
 
-async function options() {
+function options() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -40,12 +40,7 @@ async function options() {
   }
   const timeout = seconds(values.timeout, 'timeout');
   const heartbeat = seconds(values.heartbeat, 'heartbeat');
-  let prompt = positionals.join(' ');
-  if (!positionals.length && !process.stdin.isTTY) {
-    for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
-  }
-  if (!prompt.trim()) throw new Error('Missing task. ' + usage);
-  return { ...values, cwd, timeout, heartbeat, prompt };
+  return { ...values, cwd, timeout, heartbeat, positionals };
 }
 
 function diagnostic(value = '') {
@@ -53,9 +48,10 @@ function diagnostic(value = '') {
 }
 
 export async function run(agent, adapter) {
+  const started = performance.now();
   let opts;
   try {
-    opts = await options();
+    opts = options();
   } catch (err) {
     const end = process.argv.indexOf('--', 2);
     const flags = process.argv.slice(2, end < 0 ? undefined : end);
@@ -69,7 +65,6 @@ export async function run(agent, adapter) {
     return;
   }
   if (!opts) return;
-  const started = performance.now();
   let responding = false;
   let heartbeat;
   let terminal;
@@ -93,7 +88,40 @@ export async function run(agent, adapter) {
     }
   }
 
+  // Start the same wall-clock budget before waiting for the caller to close stdin.
+  opts.prompt = opts.positionals.join(' ');
+  let expired = false;
+  if (!opts.positionals.length && !process.stdin.isTTY) {
+    const timer = opts.timeout && setTimeout(() => {
+      expired = true;
+      process.stdin.destroy();
+    }, opts.timeout);
+    try {
+      for await (const chunk of process.stdin.setEncoding('utf8')) opts.prompt += chunk;
+    } catch (err) {
+      if (!expired) {
+        process.exitCode = 2;
+        emit('failed', { exit_code: 2, message: diagnostic(err.message) });
+        return;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (expired || (opts.timeout && performance.now() - started >= opts.timeout)) {
+    process.exitCode = 124;
+    emit('timeout', { exit_code: 124 });
+    return;
+  }
+  if (!opts.prompt.trim()) {
+    process.exitCode = 2;
+    emit('failed', { exit_code: 2, message: 'Missing task. ' + usage });
+    return;
+  }
+
+  let lastError;
   const stream = {
+    rememberError(message) { lastError = diagnostic(message); },
     emit,
     delta(text) {
       if (typeof text !== 'string' || !text) return;
@@ -105,7 +133,10 @@ export async function run(agent, adapter) {
       responding = false;
       emit(type, { tool: diagnostic(name || 'tool'), id });
     },
-    finish(text) { terminal = { text: typeof text === 'string' ? text : '' }; },
+    finish(text) {
+      terminal = typeof text === 'string' && text.trim()
+        ? { text } : { error: 'Empty final response. Check tool results before retrying.' };
+    },
     fail(reason) { terminal = { error: diagnostic(reason) || 'CLI reported failure' }; },
   };
   const { args, input, onEvent } = adapter(opts, stream);
@@ -133,7 +164,13 @@ export async function run(agent, adapter) {
     stopped = { type, exitCode };
     clearTimeout(heartbeat);
     kill('SIGTERM');
-    killTimer = setTimeout(() => kill('SIGKILL'), 1500);
+    killTimer = setTimeout(() => {
+      kill('SIGKILL');
+      // Detached descendants may still hold inherited pipes after the CLI exits.
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 1500);
   }
   process.once('SIGINT', () => stop('cancelled', 130));
   process.once('SIGTERM', () => stop('cancelled', 143));
@@ -144,15 +181,21 @@ export async function run(agent, adapter) {
       else throw err;
     });
   }
-  const timeout = opts.timeout && setTimeout(() => stop('timeout', 124), opts.timeout);
+  const remaining = opts.timeout - (performance.now() - started);
+  const timeout = opts.timeout && setTimeout(() => stop('timeout', 124), Math.max(1, remaining));
   child.once('error', err => {
     launchError = err.code === 'ENOENT' ? agent + ' not found on PATH' : err.message;
   });
   child.stdin.on('error', err => {
     if (err.code !== 'EPIPE') launchError = err.message;
   });
+  let modeWarning = false;
   child.stderr.setEncoding('utf8').on('data', chunk => {
     stderr = (stderr + chunk).slice(-4096);
+    if (!modeWarning && !stopped && /--mode [\w-]+ has no effect/i.test(stderr)) {
+      modeWarning = true;
+      emit('warning', { message: 'CLI reported that the requested execution mode has no effect.' });
+    }
   });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on('line', line => {
@@ -172,7 +215,7 @@ export async function run(agent, adapter) {
     } else if (launchError || code !== 0 || !terminal || 'error' in terminal) {
       process.exitCode = launchError ? 127 : code || 1;
       const lines = stderr.trim().split('\n').filter(line => !/^\s+at /.test(line));
-      const reason = launchError || terminal?.error || lines.at(-1)
+      const reason = launchError || terminal?.error || lastError || lines.at(-1)
         || (signal ? 'CLI stopped by ' + signal : code ? 'CLI exited ' + code : 'Missing final event');
       emit('failed', { exit_code: process.exitCode, message: diagnostic(reason) });
     } else {

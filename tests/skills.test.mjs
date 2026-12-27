@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -28,6 +28,10 @@ for (const name of agents) {
     process.stderr.write(process.env.DIAGNOSTIC);
     process.stdout.write('CLI banner\n');
     process.stdout.write(process.env.EVENTS);
+    if (process.env.PIPE_HOLDER) {
+      require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'],
+        { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();
+    }
     if (process.env.HANG) setInterval(() => {}, 1000);
     process.exitCode = Number(process.env.EXIT);
   `, { mode: 0o755 });
@@ -227,4 +231,70 @@ test('copies are in sync and a single installed skill works from another cwd', (
   const result = spawnSync(process.execPath, [join(dir, 'scripts', 'run.mjs'), '--cwd', work],
     { ...config(messages), cwd: root });
   assert.equal(result.stdout, '答复\n', result.stderr);
+});
+
+test('agy preserves plan mode and surfaces execution mode warnings', () => {
+  const r = invoke('agy', traces.agy, ['--jsonl', '--', '/absolute/file'], {
+    DIAGNOSTIC: 'warning: --mode plan has no effect while slash command expansion is disabled.',
+  });
+  const { argv, stdin } = json(readFileSync(join(work, 'invocation')));
+  assert(!argv.includes('--disable-slash-commands'));
+  assert.equal(json(stdin).message.content, 'Task:\n/absolute/file');
+  assert(lines(r.stdout).some(e => e.type === 'warning'));
+});
+
+test('no adapter reports success for an empty or stale final answer', () => {
+  for (const name of agents) {
+    const terminal = name === 'agy' ? { event: 'result', result: { status: 'SUCCESS', response: ' ' } }
+      : name === 'codex' ? { type: 'turn.completed' } : { type: 'result', subtype: 'success', result: '' };
+    const preview = name === 'codex' ? [] : name === 'agy'
+      ? [step('agent_response', 'DONE', { text_delta: 'preview' })] : messages.slice(0, -1);
+    const result = invoke(name, [...preview, terminal], ['--jsonl']);
+    assert.equal(result.status, 1, name);
+    assert.match(lines(result.stdout).at(-1).message, /Empty final response/);
+  }
+});
+
+test('missing result field only uses text from the final message', () => {
+  const final = { type: 'result', subtype: 'success' };
+  const preview = messages.at(-2);
+  assert.equal(invoke('claude', [preview, final]).stdout, '答复\n');
+  assert.equal(invoke('qwen', [preview, ...messages.slice(1, 4), final]).status, 1);
+});
+
+test('Codex preserves standalone error details on failure', () => {
+  const r = invoke('codex', [{ type: 'error', message: 'Quota exhausted' }], ['--jsonl'], { EXIT: '1' });
+  assert.equal(lines(r.stdout).at(-1).message, 'Quota exhausted');
+});
+
+test('timeout includes waiting for stdin EOF', async () => {
+  const child = spawn(process.execPath, [script('agy'), '--jsonl', '--timeout', '0.15'], config([]));
+  const done = once(child, 'close');
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stdin.write('still open');
+  assert.equal((await done)[0], 124);
+  assert.equal(json(output).type, 'timeout');
+});
+
+test('a detached descendant cannot hold the timeout response indefinitely', () => {
+  const start = Date.now();
+  const r = invoke('agy', [], ['--timeout', '0.5'], { PIPE_HOLDER: '1', HANG: '1' });
+  assert.equal(r.status, 124);
+  assert(Date.now() - start < 3500);
+});
+
+test('a failed install leaves no partial skill and can be retried', () => {
+  const source = join(work, 'package');
+  const project = join(work, 'retry');
+  mkdirSync(project);
+  const installer = join(source, 'install.mjs');
+  cpSync(join(root, 'install.mjs'), installer);
+  const install = () => spawnSync(process.execPath, [installer, project, 'agy'], config([]));
+  const destination = join(project, '.agents', 'skills', 'agy');
+  assert.notEqual(install().status, 0);
+  assert(!existsSync(destination));
+  cpSync(join(root, 'skills', 'agy'), join(source, 'skills', 'agy'), { recursive: true });
+  assert.equal(install().status, 0);
+  assert(existsSync(join(destination, 'SKILL.md')));
 });

@@ -21,7 +21,7 @@ node install.mjs /path/to/project
 
 把 `/path/to/project` 换成要使用技能的项目根目录。只需要两个目标时，可以运行 `node install.mjs /path/to/project codex claude`。
 
-安装器将所选技能复制到项目的 `.agents/skills/`（[Codex](https://developers.openai.com/codex/skills/)、[Antigravity](https://antigravity.google/docs/skills/)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/)）和 `.claude/skills/`（[Claude Code](https://code.claude.com/docs/en/skills)）。已有同名目录会跳过。也可以手动复制一个完整的 `skills/<名称>/` 目录。重新打开项目会话后使用。
+安装器将所选技能复制到项目的 `.agents/skills/`（[Codex](https://developers.openai.com/codex/skills/)、[Antigravity](https://antigravity.google/docs/skills/)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/)）和 `.claude/skills/`（[Claude Code](https://code.claude.com/docs/en/skills)）。每个技能先复制到临时目录，验证必需文件后再整体移入。已有同名目录会跳过。也可以手动复制一个完整的 `skills/<名称>/` 目录。重新打开项目会话后使用。
 
 ## 在 Agent 中使用
 
@@ -66,7 +66,7 @@ TASK
 | `--model NAME` | 指定目标 CLI 的模型，省略时沿用 CLI 配置 |
 | `--write` | 在用户授权后启用对应 CLI 的编辑模式 |
 | `--heartbeat SEC` | 无状态变化时发送心跳，默认 15 秒，设为 0 关闭 |
-| `--timeout SEC` | 整次调用的时间上限，默认 900 秒，设为 0 关闭 |
+| `--timeout SEC` | 包括等待标准输入在内的时间上限，默认 900 秒，设为 0 关闭。超时后另留最多 1.5 秒清理管道 |
 | `--jsonl` | 向标准输出逐行发送结构化事件，供调用方解析 |
 
 默认进度写入 stderr，stdout 只输出一次最终答复。加 `--jsonl` 后，每行包含 `agent`、`type` 和 `elapsed_ms`。下面截取了部分示例事件。
@@ -79,8 +79,8 @@ TASK
 ```
 
 - `delta` 用于预览，粒度由 CLI 决定。Codex 通常按整条消息输出。以 `completed.text` 作为最终结果，避免把预览重复拼接到答复里。
-- `tool_error` 或 `warning` 表示需要留意执行情况。只有收到成功的结束事件且进程正常退出，才会报告 `completed`。完成后仍需检查实际改动和测试结果。
-- `failed`、`timeout`、`cancelled` 均表示未成功。超时返回 124，Ctrl+C 返回 130，找不到目标 CLI 返回 127。失败时先检查工作区，已写入的文件不会自动回滚。
+- `tool_error` 或 `warning` 表示需要留意执行情况。只有收到成功的结束事件、获得非空最终答复且进程正常退出，才会报告 `completed`。完成后仍需检查实际改动和测试结果。
+- `failed`、`timeout`、`cancelled` 均表示未成功。超时返回 124，Ctrl+C 返回 130，找不到目标 CLI 返回 127。如果 CLI 返回空答复，脚本会报告失败，即使之前已收到部分文本。失败时先检查工作区，已写入的文件不会自动回滚。
 
 ## 权限与边界
 

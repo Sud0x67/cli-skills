@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, statSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const all = ['codex', 'agy', 'qwen', 'claude'];
@@ -18,16 +18,22 @@ for (const folder of ['.agents', '.claude']) {
   mkdirSync(root, { recursive: true });
   for (const name of new Set(selected.length ? selected : all)) {
     const target = join(root, name);
-    try {
-      mkdirSync(target);
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+    if (lstatSync(target, { throwIfNoEntry: false })) {
       console.warn('Skipped existing path:', target);
       continue;
     }
-    cpSync(new URL('./skills/' + name + '/', import.meta.url), target, {
-      recursive: true, force: false, errorOnExist: true,
-    });
-    console.log('Installed:', target);
+    const staging = mkdtempSync(join(root, '.install-'));
+    try {
+      const copy = join(staging, name);
+      cpSync(new URL('./skills/' + name + '/', import.meta.url), copy, { recursive: true });
+      for (const file of ['SKILL.md', 'scripts/run.mjs', 'scripts/bridge.mjs',
+                          ...(['claude', 'qwen'].includes(name) ? ['scripts/messages.mjs'] : [])]) {
+        if (!statSync(join(copy, file)).isFile()) throw new Error('Invalid skill file: ' + file);
+      }
+      renameSync(copy, target);
+      console.log('Installed:', target);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
   }
 }

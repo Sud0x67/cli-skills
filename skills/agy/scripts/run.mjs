@@ -2,10 +2,12 @@ import { run } from './bridge.mjs';
 
 await run('agy', ({ prompt, write }, stream) => {
   const active = new Set();
+  // --disable-slash-commands also disables plan mode in agy 1.6.4.
+  const content = /^\s*\//.test(prompt) ? 'Task:\n' + prompt : prompt;
   return {
     args: ['--input-format', 'stream-json', '--output-format', 'stream-json',
-           '--mode', write ? 'accept-edits' : 'plan', '--disable-slash-commands'],
-    input: JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n',
+           '--mode', write ? 'accept-edits' : 'plan'],
+    input: JSON.stringify({ event: 'user', message: { content } }) + '\n',
     onEvent({ event, step_update: step, result }) {
       if (event === 'init') stream.emit('running');
       if (event === 'step_update' && step?.step_type === 'agent_response') {

@@ -5,7 +5,7 @@ await run('codex', ({ write, prompt }, stream) => {
   const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', write ? 'workspace-write' : 'read-only'];
   return {
     args, input: prompt,
-    onEvent({ type, item, error }) {
+    onEvent({ type, item, error, message }) {
       switch (type) {
         case 'turn.started':
           stream.emit('running');
@@ -32,6 +32,7 @@ await run('codex', ({ write, prompt }, stream) => {
           break;
         // Codex also emits recoverable connection errors before retrying.
         case 'error':
+          stream.rememberError(message || error?.message);
           stream.emit('warning', { message: 'Codex stream error, waiting for turn status' });
       }
     },

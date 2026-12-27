@@ -5,6 +5,7 @@ export function messages(stream) {
   let answer = '';
 
   function startTool(block) {
+    answer = '';
     if (tools.has(block.id)) return;
     tools.set(block.id, block.name);
     stream.tool('tool_start', block.name, block.id);
@@ -15,7 +16,10 @@ export function messages(stream) {
     const { type, event, message } = msg;
     if (type === 'system' && msg.subtype === 'init') stream.emit('running');
     if (type === 'stream_event') {
-      if (event?.type === 'message_start') partial = false;
+      if (event?.type === 'message_start') {
+        partial = false;
+        answer = '';
+      }
       if (event?.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
         startTool(event.content_block);
       }
@@ -25,6 +29,7 @@ export function messages(stream) {
       }
     }
     if ((type === 'assistant' || type === 'user') && Array.isArray(message?.content)) {
+      answer = '';
       const parts = [];
       for (const block of message.content) {
         if (block?.type === 'tool_use') startTool(block);
@@ -36,8 +41,9 @@ export function messages(stream) {
         if (type === 'assistant' && block?.type === 'text') parts.push(block.text);
       }
       if (parts.length) {
-        answer = parts.join('');
-        if (!partial) stream.delta(answer);
+        const text = parts.join('');
+        if (!tools.size) answer = text;
+        if (!partial) stream.delta(text);
       }
       if (type === 'assistant') partial = false;
     }
@@ -50,7 +56,7 @@ export function messages(stream) {
         if (msg.permission_denials?.length) {
           stream.emit('warning', { message: 'Some tool permissions were denied. Verify the work.' });
         }
-        stream.finish(msg.result || answer);
+        stream.finish(Object.hasOwn(msg, 'result') ? msg.result : answer);
       }
     }
   };
