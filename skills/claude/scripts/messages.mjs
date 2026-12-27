@@ -6,9 +6,9 @@ export function messages(stream) {
 
   function startTool(block) {
     answer = '';
-    if (tools.has(block.id)) return;
+    const previous = tools.get(block.id);
     tools.set(block.id, block.name);
-    stream.tool('tool_start', block.name, block.id);
+    stream.tool(previous ? 'tool_update' : 'tool_start', block.name, block.id, block.input);
   }
 
   return msg => {

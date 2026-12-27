@@ -1,11 +1,11 @@
 // Standalone skill runtime. Edit the codex copy, then run node tools/sync.mjs.
-import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 
-const usage = 'node run.mjs [--cwd DIR] [--model NAME] [--write] [--jsonl] [--timeout SEC] [--heartbeat SEC] [-- TASK]';
+const usage = 'node run.mjs [--cwd DIR] [--model NAME] [--write] [--jsonl] [--details] [--timeout SEC] [--heartbeat SEC] [-- TASK]';
 
 function seconds(value, flag) {
   const n = Number(value);
@@ -22,6 +22,7 @@ function options() {
       cwd: { type: 'string', default: '.' },
       model: { type: 'string' },
       write: { type: 'boolean' },
+      details: { type: 'boolean' },
       jsonl: { type: 'boolean' },
       timeout: { type: 'string', default: '900' },
       heartbeat: { type: 'string', default: '15' },
@@ -45,6 +46,100 @@ function options() {
 
 function diagnostic(value = '') {
   return stripVTControlCharacters(String(value)).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 500);
+}
+
+// Only show known commands and safe subcommands. Never echo arbitrary shell arguments.
+function toolDetails(input, cwd) {
+  const details = {};
+  const paths = Array.isArray(input?.changes)
+    ? input.changes.map(change => change?.path)
+    : [input?.file_path ?? input?.filePath ?? input?.absolute_path ?? input?.path ?? input?.AbsolutePath ?? input?.TargetFile];
+  const files = paths.filter(p => typeof p === 'string' && p).map(p => {
+    const absolute = resolve(cwd, p);
+    let local = relative(cwd, absolute);
+    if (isAbsolute(p) && local.startsWith('..')) {
+      // Parent aliases such as /var and /private/var can refer to the same directory.
+      try {
+        local = relative(realpathSync(cwd), resolve(realpathSync(dirname(absolute)), basename(absolute)));
+      } catch { /* Keep the lexical path for missing directories. */ }
+    }
+    return isAbsolute(local) || /^\.\.(?:[\\/]|$)/.test(local) ? '[external]' : diagnostic(local || '.');
+  });
+  if (files.length) details.files = files;
+  const command = input?.command ?? input?.CommandLine ?? input?.command_line;
+  if (typeof command === 'string') {
+    const inner = command.replace(/^(?:\/\S+\/)?(?:ba|z)?sh -l?c ['"]?/, '');
+    const match = inner.match(/^(?:\/\S+\/)?(git|npm|pnpm|yarn|node|python3?|pytest|cargo|go|rg|ls|cat|curl|make)(?=\s|$|['"])/);
+    const sub = inner.trim().split(/\s+/, 2)[1]?.replace(/['"]$/, '');
+    const safe = ['status', 'diff', 'log', 'show', 'test', 'run', 'build', 'check', 'install', '--test', '--version'];
+    details.command = match ? match[1] + (safe.includes(sub) ? ' ' + sub : '') : '[command]';
+  }
+  return details;
+}
+
+// Compare against the same commit even if the child commits its work.
+function snapshot(cwd, base) {
+  function git(...args) {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 2000,
+      maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  }
+  try {
+    if (!base) {
+      try { base = git('rev-parse', '--verify', 'HEAD').trim(); }
+      catch { base = git('hash-object', '-t', 'tree', '--stdin').trim(); }
+    }
+    const files = new Map();
+    function record(path, counts) {
+      if (files.size >= 5000) return;
+      const stat = lstatSync(resolve(cwd, path), { throwIfNoEntry: false });
+      files.set(path, { stamp: stat && [stat.size, stat.mtimeMs, stat.mode].join('/'), counts });
+    }
+    const diff = git('diff', '--relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--numstat', '-z', base, '--', '.');
+    for (const line of diff.split('\0').filter(Boolean)) {
+      const [added, removed, ...name] = line.split('\t');
+      record(name.join('\t'), added === '-' ? {} : { added: Number(added), removed: Number(removed) });
+    }
+    for (const path of git('ls-files', '--others', '--exclude-standard', '-z', '--', '.').split('\0').filter(Boolean)) {
+      record(path, null);
+    }
+    return files.size >= 5000 ? null : { base, files };
+  } catch {
+    return null;
+  }
+}
+
+function reportChanges(before, cwd, emit) {
+  const after = before && snapshot(cwd, before.base);
+  if (!after) return emit('warning', { message: 'Git change summary unavailable' });
+  let total = 0;
+  let newFiles = 0;
+  for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
+    const old = before.files.get(path);
+    const current = after.files.get(path);
+    if (old && current && old.stamp === current.stamp) continue;
+    // A pre-existing diff cannot be attributed to this run.
+    let counts = {};
+    if (!old && current) {
+      counts = current.counts ?? (++newFiles <= 32 ? newFileCounts(resolve(cwd, path)) : {});
+    }
+    emit('file_change', { path: diagnostic(path), ...counts });
+    total++;
+  }
+  emit('change_summary', { total });
+}
+
+function newFileCounts(path) {
+  try {
+    const stat = lstatSync(path);
+    if (stat.isFile() && stat.size <= 1024 * 1024) {
+      const data = readFileSync(path);
+      if (!data.includes(0)) {
+        const added = data.reduce((n, byte) => n + (byte === 10), 0);
+        return { added: added + Number(data.length > 0 && data.at(-1) !== 10), removed: 0 };
+      }
+    }
+  } catch { /* File disappeared during reporting. */ }
+  return {};
 }
 
 export async function run(agent, adapter) {
@@ -75,9 +170,14 @@ export async function run(agent, adapter) {
     if (opts.jsonl) {
       console.log(JSON.stringify({ agent, type, elapsed_ms, ...fields }));
     } else if (type !== 'delta') {
-      const detail = type === 'starting'
+      let detail = type === 'starting'
         ? fields.mode + ' requestedModel=' + (fields.requestedModel ?? 'CLI Default')
         : fields.tool || fields.message || '';
+      if (fields.files) detail += ' ' + fields.files.join(', ');
+      if (fields.command) detail += ' ' + fields.command;
+      if (fields.duration_ms != null) detail += ' (' + fields.duration_ms + 'ms)';
+      if (type === 'file_change') detail = fields.path + (fields.added == null ? '' : ' +' + fields.added + ' -' + fields.removed);
+      if (type === 'change_summary') detail = fields.total + (fields.total === 1 ? ' file' : ' files');
       const prefix = '[' + agent + ' ' + (elapsed_ms / 1000).toFixed(1) + 's] ';
       console.error(prefix + type + (detail ? ' ' + diagnostic(detail) : ''));
       if (type === 'completed' && fields.text) {
@@ -122,6 +222,7 @@ export async function run(agent, adapter) {
   }
 
   let lastError;
+  const activeTools = new Map();
   const stream = {
     rememberError(message) { lastError = diagnostic(message); },
     clearError() { lastError = undefined; },
@@ -132,9 +233,23 @@ export async function run(agent, adapter) {
       responding = true;
       if (opts.jsonl) emit('delta', { text });
     },
-    tool(type, name, id) {
+    tool(type, name, id, input) {
       responding = false;
-      emit(type, { tool: diagnostic(name || 'tool'), id });
+      const now = performance.now();
+      const previous = activeTools.get(id);
+      const details = opts.details ? toolDetails(input, opts.cwd) : {};
+      const fields = { tool: diagnostic(name || previous?.tool || 'tool'), id, ...previous?.details, ...details };
+      if (type === 'tool_start') {
+        if (id != null) activeTools.set(id, { start: now, tool: fields.tool, details });
+      } else if (type === 'tool_update') {
+        if (!previous || !Object.keys(details).length ||
+            JSON.stringify(previous.details) === JSON.stringify(details)) return;
+        previous.details = { ...previous.details, ...details };
+      } else if (previous) {
+        fields.duration_ms = Math.round(now - previous.start);
+        activeTools.delete(id);
+      }
+      emit(type, fields);
     },
     finish(text) {
       terminal = typeof text === 'string' && text.trim()
@@ -147,6 +262,9 @@ export async function run(agent, adapter) {
   const { args, input, onEvent, onTrailingEvent } = adapter(opts, stream);
   if (opts.model) args.push('--model', opts.model);
   emit('starting', { mode: opts.write ? 'write' : 'review', requestedModel: opts.model ?? null });
+
+  const track = opts.details && opts.write;
+  const before = track && snapshot(opts.cwd);
 
   // A separate process group lets cancellation reach the CLI's tools too.
   const group = process.platform !== 'win32';
@@ -213,11 +331,12 @@ export async function run(agent, adapter) {
     else onEvent(event);
   });
   child.once('close', (code, signal) => {
-    clearTimeout(heartbeat);
     clearTimeout(timeout);
     clearTimeout(killTimer);
+    if (stopped && group) kill('SIGKILL');
+    if (track && !launchError) reportChanges(before, opts.cwd, emit);
+    clearTimeout(heartbeat);
     if (stopped) {
-      if (group) kill('SIGKILL');
       process.exitCode = stopped.exitCode;
       emit(stopped.type, { exit_code: stopped.exitCode });
     } else if (launchError || code !== 0 || !terminal || 'error' in terminal) {

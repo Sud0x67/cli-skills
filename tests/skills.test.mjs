@@ -25,6 +25,12 @@ for (const name of agents) {
     writeFileSync('invocation', JSON.stringify({
       argv: process.argv.slice(2), stdin: readFileSync(0, 'utf8'), parent: process.env.CLI_SKILLS_PARENT,
     }));
+    if (process.env.CHANGE_FILES) {
+      writeFileSync('tracked', 'after\nline\n');
+      writeFileSync('dirty', 'edited again');
+      writeFileSync('new file', 'one\ntwo');
+      require('node:fs').unlinkSync('deleted');
+    }
     process.stderr.write(process.env.DIAGNOSTIC);
     process.stdout.write('CLI banner\n');
     process.stdout.write(process.env.EVENTS);
@@ -104,6 +110,7 @@ for (const name of agents) {
     assert.equal(result.stderr, '');
     assert.doesNotMatch(result.stdout, /PRIVATE/);
     const events = lines(result.stdout);
+    assert(events.find(e => e.type === 'tool_end').duration_ms >= 0);
     assert.equal(events[0].requestedModel, 'demo');
     assert(events.every(e => e.agent === name && e.elapsed_ms >= 0));
     assert.deepEqual(events.filter(e => e.type !== 'delta').map(e => e.type),
@@ -353,4 +360,76 @@ test('Codex forgets errors after recovery but retains details for bare turn fail
   const reason = events => lines(invoke('codex', events, ['--jsonl']).stdout).at(-1).message;
   assert.equal(reason([error, failure]), error.message);
   assert.equal(reason([error, { type: 'turn.started' }, failure]), 'Codex turn failed');
+});
+
+test('details retain late tool input without printing script arguments or tool output', () => {
+  const bash = { ...tool, name: 'Bash', input: {} };
+  const full = { ...bash, input: { command: 'node --test PRIVATE' } };
+  for (const agent of ['claude', 'qwen']) {
+    const result = invoke(agent, [
+      { type: 'stream_event', event: { type: 'content_block_start', content_block: bash } },
+      { type: 'assistant', message: { content: [full] } },
+      messages[3], messages.at(-1),
+    ], ['--details', '--jsonl']);
+    assert.doesNotMatch(result.stdout, /PRIVATE/);
+    const events = lines(result.stdout);
+    assert.equal(events.filter(e => e.type === 'tool_start').length, 1);
+    assert.equal(events.find(e => e.type === 'tool_update').command, 'node --test');
+    assert.equal(events.find(e => e.type === 'tool_end').command, 'node --test');
+  }
+});
+
+test('details show relative paths and safe command summaries on stderr', () => {
+  const r = invoke('agy', [
+    step('tool', 'ACTIVE', { tool_name: 'read_file', tool_info: { input: { path: join(work, 'a.js') } } }),
+    ...traces.agy.slice(2),
+  ], ['--details']);
+  assert.match(r.stderr, /tool_end read_file a\.js \(\d+ms\)/);
+  assert.equal(r.stdout, '答复\n');
+  const shell = { ...cmd, command: "/bin/zsh -lc 'git status --token=PRIVATE'" };
+  const c = invoke('codex', [
+    { type: 'item.started', item: shell },
+    { type: 'item.completed', item: { ...shell, exit_code: 1 } },
+    ...traces.codex.slice(-2),
+  ], ['--details']);
+  assert.match(c.stderr, /tool_error command_execution git status \(\d+ms\)/);
+  assert.doesNotMatch(c.stderr + r.stderr, /PRIVATE/);
+});
+
+test('write details report workspace changes even on failure and omit unrelated dirty files', () => {
+  const cwd = join(work, 'repo');
+  mkdirSync(cwd);
+  function git(...args) {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  git('init', '-q');
+  for (const name of ['tracked', 'dirty', 'deleted', 'untouched']) writeFileSync(join(cwd, name), 'before\n');
+  writeFileSync(join(cwd, '.gitignore'), 'invocation\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-qm', 'initial');
+  for (const name of ['dirty', 'untouched']) writeFileSync(join(cwd, name), 'in progress');
+  const r = invoke('codex', traces.codex, ['--cwd', cwd, '--write', '--details', '--jsonl'], {
+    CHANGE_FILES: '1', EXIT: '1', PATH: work + ':' + process.env.PATH,
+  });
+  const events = lines(r.stdout);
+  assert.equal(events.at(-1).type, 'failed');
+  assert.equal(events.at(-2).total, 4, r.stdout);
+  const files = events.filter(e => e.type === 'file_change');
+  assert.deepEqual(files.map(e => [e.path, e.added, e.removed]).sort(), [
+    ['deleted', 0, 1], ['dirty', undefined, undefined], ['new file', 2, 0], ['tracked', 2, 1],
+  ]);
+});
+
+test('missing Git only warns and external tool paths are masked', () => {
+  const r = invoke('codex', [
+    { type: 'item.completed', item: { type: 'file_change', changes: [{ path: '../PRIVATE' }, { path: 'ok.js' }] } },
+    ...traces.codex.slice(-2),
+  ], ['--write', '--details', '--jsonl']);
+  assert.equal(r.status, 0);
+  assert.doesNotMatch(r.stdout, /PRIVATE/);
+  const events = lines(r.stdout);
+  assert.deepEqual(events.find(e => e.type === 'tool_end').files, ['[external]', 'ok.js']);
+  assert.equal(events.at(-2).type, 'warning');
+  assert.equal(events.at(-1).type, 'completed');
 });

@@ -67,6 +67,7 @@ TASK
 | `--write` | 在用户授权后启用对应 CLI 的编辑模式 |
 | `--heartbeat SEC` | 无状态变化时发送心跳，默认 15 秒，设为 0 关闭 |
 | `--timeout SEC` | 包括等待标准输入在内的时间上限，默认 900 秒，设为 0 关闭。超时后另留最多 1.5 秒清理管道 |
+| `--details` | 显示文件路径、命令摘要，写入模式下还会汇总 Git 工作区变化 |
 | `--jsonl` | 向标准输出逐行发送结构化事件，供调用方解析 |
 
 默认进度写入 stderr，stdout 只输出一次最终答复。加 `--jsonl` 后，每行包含 `agent`、`type` 和 `elapsed_ms`。下面截取了部分示例事件。
@@ -83,6 +84,31 @@ TASK
 - `delta` 用于预览，粒度由 CLI 决定。Codex 通常按整条消息输出。以 `completed.text` 作为最终结果，避免把预览重复拼接到答复里。
 - `tool_error` 或 `warning` 表示需要留意执行情况。只有收到成功的结束事件、获得非空最终答复且进程正常退出，才会报告 `completed`。完成后仍需检查实际改动和测试结果。
 - `failed`、`timeout`、`cancelled` 均表示未成功。超时返回 124，Ctrl+C 返回 130，找不到目标 CLI 返回 127。如果 CLI 返回空答复，脚本会报告失败，即使之前已收到部分文本。失败时先检查工作区，已写入的文件不会自动回滚。
+
+## 详细进度
+
+默认情况下，能按工具 ID 配对的 `tool_end` 和 `tool_error` 会包含 `duration_ms`，记录脚本收到开始和结束事件之间的毫秒数。使用以下命令查看详细进度，可叠加 `--jsonl`。
+
+```sh
+node skills/claude/scripts/run.mjs --cwd . --write --details -- '补充解析器测试，只改 tests/ 目录'
+```
+
+示例输出节选
+
+```text
+[claude 1.1s] tool_start Edit
+[claude 1.2s] tool_update Edit tests/parser.test.mjs
+[claude 1.3s] tool_end Edit tests/parser.test.mjs (200ms)
+[claude 2.1s] tool_start Bash node --test
+[claude 3.4s] tool_end Bash node --test (1300ms)
+[claude 3.6s] file_change tests/parser.test.mjs +12 -0
+[claude 3.6s] change_summary 1 file
+```
+
+- 工具事件按上游提供的字段显示 `files` 或 `command`。输入晚于开始事件到达时，可能收到同一 ID 的 `tool_update`。工作区外路径显示为 `[external]`。命令仅显示白名单中的程序和常用子命令，未知命令显示为 `[command]`。详细日志可能包含敏感文件名，分享前请检查。
+- `--write --details` 在任务前后比较目标目录的 Git 工作区，结束时按文件发送 `file_change`（`path` 及可用的 `added`、`removed`），再发送 `change_summary`（`total`）。失败时也可能有改动，仍以最后的终止事件判断任务是否成功。
+- 忽略 Git 已忽略的未跟踪文件。对原有改动按大小、修改时间和权限判断变化，可能漏报或包含并发修改。原有改动和二进制文件省略行数。新未跟踪文件仅统计前 32 个中不超过 1 MiB 的普通文本文件。重命名按删除和新增展示。
+- Git 不可用、目录不在仓库中、快照达到 5000 个差异文件或 Git 查询超限时，仅提示汇总不可用，不影响任务结果。
 
 ## 权限与边界
 

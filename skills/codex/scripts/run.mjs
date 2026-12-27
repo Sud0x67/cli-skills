@@ -28,7 +28,7 @@ await run('codex', ({ write, prompt }, stream) => {
             answer = '';
             const failed = item.status === 'failed' || !!item.exit_code;
             const state = type === 'item.started' ? 'tool_start' : failed ? 'tool_error' : 'tool_end';
-            stream.tool(state, item.tool || item.type, item.id);
+            stream.tool(state, item.tool || item.type, item.id, item);
           }
           break;
         }

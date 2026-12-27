@@ -16,11 +16,11 @@ await run('agy', ({ prompt, write }, stream) => {
       if (event === 'step_update' && step?.step_type === 'tool') {
         const id = step.step_index;
         const name = step.tool_name || step.tool_info?.name;
-        if (!active.has(id)) stream.tool('tool_start', name, id);
+        if (!active.has(id)) stream.tool('tool_start', name, id, step.tool_info?.input ?? step.tool_info?.arguments);
         active.add(id);
         if (step.state === 'DONE' || step.state === 'ERROR') {
           const failed = step.state === 'ERROR' || step.tool_info?.error;
-          stream.tool(failed ? 'tool_error' : 'tool_end', name, id);
+          stream.tool(failed ? 'tool_error' : 'tool_end', name, id, step.tool_info?.input ?? step.tool_info?.arguments);
           active.delete(id);
         }
       }
