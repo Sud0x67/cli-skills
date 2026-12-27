@@ -75,7 +75,9 @@ export async function run(agent, adapter) {
     if (opts.jsonl) {
       console.log(JSON.stringify({ agent, type, elapsed_ms, ...fields }));
     } else if (type !== 'delta') {
-      const detail = fields.tool || fields.message || fields.mode || '';
+      const detail = type === 'starting'
+        ? fields.mode + ' requestedModel=' + (fields.requestedModel ?? 'CLI Default')
+        : fields.tool || fields.message || '';
       const prefix = '[' + agent + ' ' + (elapsed_ms / 1000).toFixed(1) + 's] ';
       console.error(prefix + type + (detail ? ' ' + diagnostic(detail) : ''));
       if (type === 'completed' && fields.text) {
@@ -144,7 +146,7 @@ export async function run(agent, adapter) {
   };
   const { args, input, onEvent, onTrailingEvent } = adapter(opts, stream);
   if (opts.model) args.push('--model', opts.model);
-  emit('starting', { mode: opts.write ? 'write' : 'review' });
+  emit('starting', { mode: opts.write ? 'write' : 'review', requestedModel: opts.model ?? null });
 
   // A separate process group lets cancellation reach the CLI's tools too.
   const group = process.platform !== 'win32';

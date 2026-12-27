@@ -37,7 +37,7 @@ node install.mjs /path/to/project
 调用方会收到带 Agent 名称和耗时的状态。下面是一次审查任务的示例输出。
 
 ```text
-[claude 0.0s] starting review
+[claude 0.0s] starting review requestedModel=CLI Default
 [claude 0.4s] running
 [claude 1.2s] tool_start Read
 [claude 1.3s] tool_end Read
@@ -72,12 +72,14 @@ TASK
 默认进度写入 stderr，stdout 只输出一次最终答复。加 `--jsonl` 后，每行包含 `agent`、`type` 和 `elapsed_ms`。下面截取了部分示例事件。
 
 ```jsonl
+{"agent":"qwen","type":"starting","elapsed_ms":0,"mode":"review","requestedModel":null}
 {"agent":"qwen","type":"tool_start","elapsed_ms":500,"tool":"Read","id":"read-1"}
 {"agent":"qwen","type":"tool_end","elapsed_ms":610,"tool":"Read","id":"read-1"}
 {"agent":"qwen","type":"delta","elapsed_ms":920,"text":"检查完成。"}
 {"agent":"qwen","type":"completed","elapsed_ms":970,"text":"检查完成。","exit_code":0}
 ```
 
+- `starting.requestedModel` 记录传给 CLI 的 `--model` 参数。省略时为 `null`，终端显示 `CLI Default`。该字段无法确认服务端实际使用的模型。
 - `delta` 用于预览，粒度由 CLI 决定。Codex 通常按整条消息输出。以 `completed.text` 作为最终结果，避免把预览重复拼接到答复里。
 - `tool_error` 或 `warning` 表示需要留意执行情况。只有收到成功的结束事件、获得非空最终答复且进程正常退出，才会报告 `completed`。完成后仍需检查实际改动和测试结果。
 - `failed`、`timeout`、`cancelled` 均表示未成功。超时返回 124，Ctrl+C 返回 130，找不到目标 CLI 返回 127。如果 CLI 返回空答复，脚本会报告失败，即使之前已收到部分文本。失败时先检查工作区，已写入的文件不会自动回滚。

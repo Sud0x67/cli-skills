@@ -104,6 +104,7 @@ for (const name of agents) {
     assert.equal(result.stderr, '');
     assert.doesNotMatch(result.stdout, /PRIVATE/);
     const events = lines(result.stdout);
+    assert.equal(events[0].requestedModel, 'demo');
     assert(events.every(e => e.agent === name && e.elapsed_ms >= 0));
     assert.deepEqual(events.filter(e => e.type !== 'delta').map(e => e.type),
       ['starting', 'running', 'tool_start', 'tool_end', 'responding', 'completed']);
@@ -121,10 +122,19 @@ for (const name of agents) {
     assert.equal(argv[argv.indexOf(flag) + 1], mode);
   });
 
+  test(name + ' leaves model selection to the CLI by default', () => {
+    const result = invoke(name, traces[name], ['--jsonl']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(lines(result.stdout)[0].requestedModel, null);
+    const { argv } = json(readFileSync(join(work, 'invocation')));
+    assert(!argv.some(arg => arg === '--model' || arg.startsWith('--model=')));
+  });
+
   test(name + ' supports explicit edits, prints only the final answer to stdout', () => {
     const result = invoke(name, traces[name], ['--write', '--', task]);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, '答复\n');
+    assert.match(result.stderr, /starting write requestedModel=CLI Default/);
     assert.match(result.stderr, /tool_start.*\n.*tool_end/);
     assert.doesNotMatch(result.stderr, /PRIVATE/);
     const { argv } = json(readFileSync(join(work, 'invocation')));
