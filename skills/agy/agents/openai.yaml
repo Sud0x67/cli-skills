@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity CLI"
+  short_description: "Delegate to Antigravity and stream tool activity"
+  default_prompt: "Use $agy to review the current changes and report progress."

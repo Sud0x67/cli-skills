@@ -1,0 +1,4 @@
+interface:
+  display_name: "Claude Code CLI"
+  short_description: "Delegate to Claude Code and stream tool activity"
+  default_prompt: "Use $claude to review the current changes and report progress."

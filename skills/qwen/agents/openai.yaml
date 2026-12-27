@@ -1,0 +1,4 @@
+interface:
+  display_name: "Qwen Code CLI"
+  short_description: "Delegate to Qwen Code and stream tool activity"
+  default_prompt: "Use $qwen to review the current changes and report progress."

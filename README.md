@@ -1,2 +1,96 @@
 # cli-skills
-Delegate tasks between Codex, Antigravity, Qwen Code and Claude Code with portable skills and live CLI status.
+
+让一个编程 Agent 点名调用另一个 Agent 的本机 CLI，并把执行进度传回当前会话。四个技能可以单独安装，也可以一起使用。每个技能以**接收任务的 Agent** 命名。
+
+| 技能 | 调用的 CLI | 流式协议 | 默认模式 | 加 `--write` |
+| --- | --- | --- | --- | --- |
+| [codex](skills/codex/SKILL.md) | OpenAI Codex | [exec --json](https://developers.openai.com/blog/eval-skills) | read-only | workspace-write |
+| [agy](skills/agy/SKILL.md) | Google Antigravity | [stream-json](https://antigravity.google/docs/cli/headless/) | plan | accept-edits |
+| [qwen](skills/qwen/SKILL.md) | Qwen Code | [stream-json](https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/) | plan | auto-edit |
+| [claude](skills/claude/SKILL.md) | Claude Code | [stream-json](https://code.claude.com/docs/en/cli-reference) | plan | acceptEdits |
+
+## 安装到项目
+
+需要 Node.js 20+ 和已安装、已登录的目标 CLI。脚本只用 Node.js 内置模块，沿用目标 CLI 的模型配置和额度。请先确认调用方的终端可以通过 `PATH` 找到目标命令。
+
+```sh
+git clone https://github.com/Sud0x67/cli-skills.git
+cd cli-skills
+node install.mjs /path/to/project
+```
+
+把 `/path/to/project` 换成要使用技能的项目根目录。只需要两个目标时，可以运行 `node install.mjs /path/to/project codex claude`。
+
+安装器将所选技能复制到项目的 `.agents/skills/`（[Codex](https://developers.openai.com/codex/skills/)、[Antigravity](https://antigravity.google/docs/skills/)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/)）和 `.claude/skills/`（[Claude Code](https://code.claude.com/docs/en/skills)）。已有同名目录会跳过。也可以手动复制一个完整的 `skills/<名称>/` 目录。重新打开项目会话后使用。
+
+## 在 Agent 中使用
+
+在目标项目的对话中点名调用，或通过宿主的技能菜单选择。按顺序委派多个任务时，由最初的调用方分别发起，避免子进程互相调用。
+
+| 当前会话 | 示例 |
+| --- | --- |
+| Codex | `$claude 请审查未提交的修改，只报告能复现的问题，显示工具进度。` |
+| Claude Code | `/codex 给解析器补一个空输入测试，只改 tests/，完成后报告测试结果。` |
+| Qwen Code | `/agy 只读检查启动流程，列出配置加载顺序。` |
+| Antigravity | `/qwen 找出这个项目里最容易遗漏的边界条件，先别改代码。` |
+
+调用方会收到带 Agent 名称和耗时的状态。下面是一次审查任务的示例输出。
+
+```text
+[claude 0.0s] starting review
+[claude 0.4s] running
+[claude 1.2s] tool_start Read
+[claude 1.3s] tool_end Read
+[claude 2.7s] responding
+[claude 2.9s] completed
+```
+
+宿主是否能在对话中逐条显示进度，取决于它对终端输出的处理。若宿主等命令结束才显示输出，可直接在终端运行下方脚本查看实时进度。
+
+## 直接运行
+
+在本仓库根目录执行。任务可写在 `--` 后面，也可以通过标准输入传入多行文本。使用标准输入可避免将任务写入启动脚本的命令行参数。
+
+```sh
+node skills/codex/scripts/run.mjs --cwd /path/to/project -- '检查未提交的修改'
+node skills/agy/scripts/run.mjs --cwd /path/to/project --jsonl -- '解释项目结构'
+node skills/qwen/scripts/run.mjs --cwd /path/to/project --write <<'TASK'
+仅在 tests/ 中补充解析器的空输入测试。
+说明覆盖了什么，以及是否实际运行了测试。
+TASK
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `--cwd DIR` | 目标项目，默认使用当前目录 |
+| `--model NAME` | 指定目标 CLI 的模型，省略时沿用 CLI 配置 |
+| `--write` | 在用户授权后启用对应 CLI 的编辑模式 |
+| `--heartbeat SEC` | 无状态变化时发送心跳，默认 15 秒，设为 0 关闭 |
+| `--timeout SEC` | 整次调用的时间上限，默认 900 秒，设为 0 关闭 |
+| `--jsonl` | 向标准输出逐行发送结构化事件，供调用方解析 |
+
+默认进度写入 stderr，stdout 只输出一次最终答复。加 `--jsonl` 后，每行包含 `agent`、`type` 和 `elapsed_ms`。下面截取了部分示例事件。
+
+```jsonl
+{"agent":"qwen","type":"tool_start","elapsed_ms":500,"tool":"Read","id":"read-1"}
+{"agent":"qwen","type":"tool_end","elapsed_ms":610,"tool":"Read","id":"read-1"}
+{"agent":"qwen","type":"delta","elapsed_ms":920,"text":"检查完成。"}
+{"agent":"qwen","type":"completed","elapsed_ms":970,"text":"检查完成。","exit_code":0}
+```
+
+- `delta` 用于预览，粒度由 CLI 决定。Codex 通常按整条消息输出。以 `completed.text` 作为最终结果，避免把预览重复拼接到答复里。
+- `tool_error` 或 `warning` 表示需要留意执行情况。只有收到成功的结束事件且进程正常退出，才会报告 `completed`。完成后仍需检查实际改动和测试结果。
+- `failed`、`timeout`、`cancelled` 均表示未成功。超时返回 124，Ctrl+C 返回 130，找不到目标 CLI 返回 127。失败时先检查工作区，已写入的文件不会自动回滚。
+
+## 权限与边界
+
+只向允许接触项目内容的 CLI 委派任务。目标进程会继承当前环境并读取自己的配置，可能将代码发给其模型服务。规划模式的具体权限由目标 CLI 决定。脚本不添加跳过审批的参数，也不建立独立的系统沙箱。父进程通过 `CLI_SKILLS_PARENT` 标记委派，脚本在检测到该变量时拒绝再次启动。
+
+## 开发与验证
+
+```sh
+node tools/sync.mjs
+node --test tests/skills.test.mjs
+```
+
+修改共享脚本时，编辑 `skills/codex/scripts/bridge.mjs` 和 `skills/claude/scripts/messages.mjs` 中对应的文件，再同步到其他技能。离线测试使用临时 CLI 模拟事件，覆盖工具状态、文本去重、错误、超时、取消和独立安装，不会调用付费模型。

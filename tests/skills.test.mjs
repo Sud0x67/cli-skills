@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const work = mkdtempSync(join(tmpdir(), 'cli skills '));
+after(() => rmSync(work, { recursive: true, force: true }));
+const agents = ['codex', 'agy', 'qwen', 'claude'];
+const task = "--literal 你好\n$(touch UNEXPECTED) 'quoted' $HOME";
+const script = name => join(root, 'skills', name, 'scripts', 'run.mjs');
+const file = (name, base) => readFileSync(join(dirname(script(name)), base), 'utf8');
+const json = line => JSON.parse(line);
+const lines = output => output.trim().split('\n').map(json);
+
+// Only temporary executables are on PATH. No provider credentials or network required.
+for (const name of agents) {
+  writeFileSync(join(work, name), '#!' + process.execPath + '\n' + String.raw`
+    const { writeFileSync, readFileSync } = require('node:fs');
+    writeFileSync('invocation', JSON.stringify({
+      argv: process.argv.slice(2), stdin: readFileSync(0, 'utf8'), parent: process.env.CLI_SKILLS_PARENT,
+    }));
+    process.stderr.write(process.env.DIAGNOSTIC);
+    process.stdout.write('CLI banner\n');
+    process.stdout.write(process.env.EVENTS);
+    if (process.env.HANG) setInterval(() => {}, 1000);
+    process.exitCode = Number(process.env.EXIT);
+  `, { mode: 0o755 });
+}
+
+function config(events, env = {}) {
+  return {
+    cwd: work, input: task, encoding: 'utf8', timeout: 5000,
+    env: { PATH: work, EVENTS: events.map(e => JSON.stringify(e)).join('\n'),
+           EXIT: '0', DIAGNOSTIC: '', ...env },
+  };
+}
+
+function invoke(name, events, args = [], env = {}) {
+  const result = spawnSync(process.execPath, [script(name), ...args], config(events, env));
+  assert.ifError(result.error);
+  return result;
+}
+
+const tool = { type: 'tool_use', name: 'Read', id: 'read-1', input: { path: 'PRIVATE' } };
+const piece = text => ({ type: 'stream_event', event: {
+  type: 'content_block_delta', delta: { type: 'text_delta', text },
+} });
+const messages = [
+  { type: 'system', subtype: 'init' },
+  { type: 'stream_event', event: { type: 'content_block_start', content_block: tool } },
+  { type: 'assistant', message: { content: [tool] } },
+  { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tool.id, content: 'PRIVATE' }] } },
+  { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'PRIVATE' } } },
+  { type: 'assistant', parent_tool_use_id: 'nested', message: { content: [{ type: 'text', text: 'PRIVATE' }] } },
+  piece('答'), piece('复'),
+  { type: 'assistant', message: { content: [{ type: 'text', text: '答复' }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: '答复' },
+];
+const cmd = { id: 'shell-1', type: 'command_execution', command: 'PRIVATE' };
+const step = (step_type, state, data) => ({
+  event: 'step_update', step_update: { step_index: 1, step_type, state, ...data },
+});
+const traces = {
+  codex: [
+    { type: 'thread.started' }, { type: 'turn.started' },
+    { type: 'item.started', item: cmd },
+    { type: 'item.completed', item: { ...cmd, exit_code: 0, aggregated_output: 'PRIVATE' } },
+    { type: 'item.completed', item: { type: 'reasoning', text: 'PRIVATE' } },
+    { type: 'item.completed', item: { type: 'agent_message', text: '答复' } },
+    { type: 'turn.completed' },
+  ],
+  agy: [
+    { event: 'init' },
+    step('tool', 'ACTIVE', { tool_name: 'read_file' }),
+    step('tool', 'DONE', { tool_name: 'read_file', tool_info: { output: 'PRIVATE' } }),
+    step('agent_response', 'ACTIVE', { text_delta: '答' }),
+    step('agent_response', 'DONE', { text_delta: '复' }),
+    { event: 'result', result: { status: 'SUCCESS', response: '答复' } },
+  ],
+  qwen: messages,
+  claude: messages,
+};
+const modes = {
+  codex: ['--sandbox', 'read-only', 'workspace-write'],
+  agy: ['--mode', 'plan', 'accept-edits'],
+  qwen: ['--approval-mode', 'plan', 'auto-edit'],
+  claude: ['--permission-mode', 'plan', 'acceptEdits'],
+};
+
+for (const name of agents) {
+  test(name + ' streams tool state and text exactly once', () => {
+    const result = invoke(name, traces[name], ['--jsonl', '--model', 'demo']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.doesNotMatch(result.stdout, /PRIVATE/);
+    const events = lines(result.stdout);
+    assert(events.every(e => e.agent === name && e.elapsed_ms >= 0));
+    assert.deepEqual(events.filter(e => e.type !== 'delta').map(e => e.type),
+      ['starting', 'running', 'tool_start', 'tool_end', 'responding', 'completed']);
+    assert.equal(events.filter(e => e.type === 'delta').map(e => e.text).join(''), '答复');
+    assert.equal(events.at(-1).text, '答复');
+    const { argv, parent, stdin } = json(readFileSync(join(work, 'invocation')));
+    assert.equal(parent, name);
+    assert.equal(name === 'agy' ? json(stdin).message.content : stdin, task);
+    assert(!existsSync(join(work, 'UNEXPECTED')));
+    assert(!argv.includes(task));
+    assert(argv.includes(name === 'codex' ? '--json' : 'stream-json'));
+    assert.deepEqual(argv.slice(-2), ['--model', 'demo']);
+    const [flag, mode] = modes[name];
+    assert(argv.includes(flag));
+    assert.equal(argv[argv.indexOf(flag) + 1], mode);
+  });
+
+  test(name + ' supports explicit edits, prints only the final answer to stdout', () => {
+    const result = invoke(name, traces[name], ['--write', '--', task]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '答复\n');
+    assert.match(result.stderr, /tool_start.*\n.*tool_end/);
+    assert.doesNotMatch(result.stderr, /PRIVATE/);
+    const { argv } = json(readFileSync(join(work, 'invocation')));
+    const [flag, , mode] = modes[name];
+    assert.equal(argv[argv.indexOf(flag) + 1], mode);
+    assert.doesNotMatch(argv.join(' '), /yolo|danger|bypass/i);
+  });
+}
+
+test('protocol failures override a zero process exit', () => {
+  for (const [agent, event] of [
+    ['codex', { type: 'turn.failed', error: { message: 'denied' } }],
+    ['agy', { event: 'result', result: { status: 'ERROR', error: 'denied' } }],
+    ['claude', { type: 'result', subtype: 'success', is_error: true, result: 'denied' }],
+    ['qwen', { type: 'result', subtype: 'error_during_execution', error: { message: 'denied' } }],
+    ['qwen', { type: 'result', subtype: 'success', terminal_reason: 'max_tokens' }],
+  ]) {
+    const result = invoke(agent, [event], ['--jsonl']);
+    assert.equal(result.status, 1);
+    const last = lines(result.stdout).at(-1);
+    assert.equal(last.type, 'failed');
+    assert.match(last.message, /denied|max_tokens/);
+  }
+});
+
+test('incomplete streams and nonzero exits never report success', () => {
+  const truncated = invoke('codex', traces.codex.slice(0, -1));
+  assert.equal(truncated.status, 1);
+  assert.equal(truncated.stdout, '');
+  assert.match(truncated.stderr, /Missing final/);
+  const bad = invoke('claude', messages, [], { EXIT: '9', DIAGNOSTIC: 'error detail\n    at internal\n' });
+  assert.equal(bad.status, 9);
+  assert.equal(bad.stdout, '');
+  assert.match(bad.stderr, /error detail/);
+});
+
+test('nested calls, missing executable and invalid inputs fail clearly', () => {
+  assert.equal(invoke('agy', [], [], { CLI_SKILLS_PARENT: 'qwen' }).status, 2);
+  assert.equal(invoke('agy', [], ['--timeout', 'NaN']).status, 2);
+  assert.equal(invoke('agy', [], ['--model=--write']).status, 2);
+  assert.equal(invoke('agy', [], ['--', '  ']).status, 2);
+  const missing = invoke('agy', [], [], { PATH: join(work, 'none') });
+  assert.equal(missing.status, 127);
+  assert.match(missing.stderr, /not found on PATH/);
+  const invalid = invoke('claude', [], ['--jsonl', '--timeout', 'bad']);
+  assert.equal(json(invalid.stdout).exit_code, 2);
+});
+
+test('permission denials are visible even if a CLI finishes successfully', () => {
+  const result = invoke('claude', [
+    { type: 'result', subtype: 'success', result: 'partial', permission_denials: [{ tool_name: 'Edit' }] },
+  ], ['--jsonl']);
+  const events = lines(result.stdout);
+  assert(events.some(e => e.type === 'warning' && e.message.includes('denied')));
+  assert.equal(events.at(-1).text, 'partial');
+});
+
+test('failed tool and transient connection events do not hide recovery', () => {
+  const result = invoke('codex', [
+    { type: 'error', message: 'Reconnecting' },
+    { type: 'item.completed', item: { ...cmd, exit_code: 1 } },
+    ...traces.codex,
+  ], ['--jsonl']);
+  assert.equal(result.status, 0);
+  const events = lines(result.stdout);
+  assert(events.some(e => e.type === 'tool_error'));
+  assert.equal(events.at(-1).text, '答复');
+});
+
+test('silent child emits heartbeat and times out', () => {
+  const r = invoke('qwen', [], ['--jsonl', '--timeout', '0.35', '--heartbeat', '0.05'], { HANG: '1' });
+  assert.equal(r.status, 124);
+  const events = lines(r.stdout);
+  assert(events.some(e => e.type === 'heartbeat'));
+  assert.equal(events.at(-1).type, 'timeout');
+});
+
+test('tool status arrives before exit and can trigger cancellation', async () => {
+  const child = spawn(process.execPath, [script('claude'), '--jsonl', '--timeout', '3'],
+    config(messages.slice(0, 3), { HANG: '1' }));
+  const done = once(child, 'close');
+  const events = [];
+  createInterface({ input: child.stdout }).on('line', line => {
+    const { type } = json(line);
+    events.push(type);
+    if (type === 'tool_start') child.kill('SIGINT');
+  });
+  child.stdin.end(task);
+  assert.equal((await done)[0], 130);
+  assert.equal(events.at(-1), 'cancelled');
+});
+
+test('copies are in sync and a single installed skill works from another cwd', () => {
+  for (const name of agents) assert.equal(file(name, 'bridge.mjs'), file('codex', 'bridge.mjs'));
+  assert.equal(file('qwen', 'messages.mjs'), file('claude', 'messages.mjs'));
+  const install = () => spawnSync(process.execPath, [join(root, 'install.mjs'), work, 'qwen'], config([]));
+  assert.equal(install().status, 0);
+  const dir = join(work, '.agents', 'skills', 'qwen');
+  assert(!existsSync(join(work, '.agents', 'skills', 'codex')));
+  assert(existsSync(join(work, '.claude', 'skills', 'qwen', 'SKILL.md')));
+  writeFileSync(join(dir, 'SKILL.md'), 'custom');
+  assert.equal(install().status, 0);
+  assert.equal(readFileSync(join(dir, 'SKILL.md'), 'utf8'), 'custom');
+  const result = spawnSync(process.execPath, [join(dir, 'scripts', 'run.mjs'), '--cwd', work],
+    { ...config(messages), cwd: root });
+  assert.equal(result.stdout, '答复\n', result.stderr);
+});

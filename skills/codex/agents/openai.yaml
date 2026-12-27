@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex CLI"
+  short_description: "Delegate to Codex and stream tool activity"
+  default_prompt: "Use $codex to review the current changes and report progress."
